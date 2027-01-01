@@ -780,18 +780,21 @@ describe('searchMessages end date', () => {
 });
 
 describe('searchContacts limits', () => {
-  for (const [total, maxResults, expected] of [[100, undefined, 50], [100, 25, 25], [300, 999, 200], [49, undefined, 49]]) {
+  for (const [total, maxResults, expected] of [
+    [49, undefined, 49], [50, undefined, 50], [51, undefined, 50],
+    [100, 25, 25], [300, 999, 200],
+  ]) {
     it('returns ' + expected + ' of ' + total + ' contacts', () => {
       const childCards = Array.from({ length: total }, (_, i) => ({ UID: String(i) }));
       const { searchContacts } = loadApi(['searchContacts'], {
         ...limits, getAccessibleAddressBooks: () => [{ childCards }], formatContact: card => card,
       });
       const result = searchContacts('', maxResults);
-      if (total === expected) {
-        assert.deepEqual(result, childCards);
-      } else {
+      assert.deepEqual(result.contacts ?? result, childCards.slice(0, expected));
+      // At the exact limit, protect the data without pinning the ambiguous hasMore flag.
+      if (total < limits.DEFAULT_MAX_RESULTS) assert.ok(Array.isArray(result));
+      if (total > expected) {
         assert.equal(result.hasMore, true);
-        assert.equal(result.contacts.length, expected);
         assert.match(result.message, /limited/);
       }
     });
