@@ -12,43 +12,31 @@
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 
-// ─── Helpers ───────────────────────────────────────────────────────
+const { readFileSync } = require('node:fs');
+const { compileFunction } = require('node:vm');
 
-/**
- * Replicate validateToolArgs from api.js.
- */
+const source = readFileSync(require.resolve('../extension/mcp_server/api.js'), 'utf8');
+
+// Load complete declarations from the extension closure, supplying only test dependencies.
+const declarationsByName = new Map();
+function loadApi(names, bindings = {}) {
+  const declarations = names.map(name => {
+    if (declarationsByName.has(name)) return declarationsByName.get(name);
+    const pattern = new RegExp('^\\t?( *)(?:async )?function ' + name + '\\([\\s\\S]*?^\\t?\\1\\}', 'm');
+    const match = source.match(pattern);
+    assert.ok(match, 'Missing API function ' + name);
+    declarationsByName.set(name, match[0]);
+    return match[0];
+  });
+  const body = declarations.join('\n') + '\nreturn { ' + names.join(', ') + ' };';
+  return compileFunction(body, Object.keys(bindings))(...Object.values(bindings));
+}
+
+const limits = Object.fromEntries(['DEFAULT_MAX_RESULTS', 'MAX_SEARCH_RESULTS_CAP', 'SEARCH_COLLECTION_CAP']
+  .map(name => [name, Number(source.match(new RegExp('const ' + name + ' = (\\d+);'))[1])]));
+
 function createValidator(tools) {
-  const toolSchemas = Object.create(null);
-  for (const t of tools) { toolSchemas[t.name] = t.inputSchema; }
-
-  return function validateToolArgs(name, args) {
-    const schema = toolSchemas[name];
-    if (!schema) return [`Unknown tool: ${name}`];
-    const errors = [];
-    const props = schema.properties || {};
-    const required = schema.required || [];
-
-    for (const key of required) {
-      if (args[key] === undefined || args[key] === null) {
-        errors.push(`Missing required parameter: ${key}`);
-      }
-    }
-    for (const [key, value] of Object.entries(args)) {
-      const propSchema = Object.prototype.hasOwnProperty.call(props, key) ? props[key] : undefined;
-      if (!propSchema) { errors.push(`Unknown parameter: ${key}`); continue; }
-      if (value === undefined || value === null) continue;
-      const expectedType = propSchema.type;
-      if (expectedType === "array") {
-        if (!Array.isArray(value)) errors.push(`Parameter '${key}' must be an array, got ${typeof value}`);
-      } else if (expectedType === "object") {
-        if (typeof value !== "object" || Array.isArray(value))
-          errors.push(`Parameter '${key}' must be an object, got ${Array.isArray(value) ? "array" : typeof value}`);
-      } else if (expectedType && typeof value !== expectedType) {
-        errors.push(`Parameter '${key}' must be ${expectedType}, got ${typeof value}`);
-      }
-    }
-    return errors;
-  };
+  return loadApi(['validateAgainstSchema', 'validateToolArgs'], { tools }).validateToolArgs;
 }
 
 // ─── Tagging stress tests ─────────────────────────────────────────
@@ -492,36 +480,24 @@ describe('Account access: validation edge cases', () => {
 
 // ─── Pagination stress tests ──────────────────────────────────────
 
-/**
- * Replicate pagination logic from api.js paginate() helper.
- * Backward-compatible: returns plain array when offset is not provided,
- * structured response when offset IS provided.
- */
-function paginateResults(allResults, maxResults, offset) {
-  const MAX_RESULTS_CAP = 200;
-  const DEFAULT_MAX = 50;
+function messageApi(headers) {
+  const folder = { msgDatabase: { enumerateMessages: () => headers } };
+  return loadApi(['getRecentMessages', 'searchMessages', 'paginate',
+    'normalizeMessageIdForDedup', 'dedupeSearchMessageResults'], {
+    ...limits,
+    openFolder: () => ({ folder }),
+    getAccessibleFolder: () => ({ folder }),
+    refreshImapFolderSync() {},
+    getUserTags: () => [],
+  });
+}
 
-  const requestedLimit = Number(maxResults);
-  const effectiveLimit = Math.min(
-    Number.isFinite(requestedLimit) && requestedLimit > 0 ? Math.floor(requestedLimit) : DEFAULT_MAX,
-    MAX_RESULTS_CAP
-  );
-  const offsetProvided = offset !== undefined && offset !== null;
-  // Matches production paginate() offset logic exactly
-  const effectiveOffset = (offset > 0) ? Math.floor(offset) : 0;
-
-  const page = allResults.slice(effectiveOffset, effectiveOffset + effectiveLimit);
-
-  if (!offsetProvided) {
-    return page;
-  }
-  return {
-    messages: page,
-    totalMatches: allResults.length,
-    offset: effectiveOffset,
-    limit: effectiveLimit,
-    hasMore: effectiveOffset + effectiveLimit < allResults.length
-  };
+function paginateResults(rows, maxResults, offset) {
+  const now = Date.now();
+  const headers = rows.map(({ id, subject }, i) => ({
+    messageId: id, subject, date: (now - i) * 1000, getStringProperty: () => '',
+  }));
+  return messageApi(headers).getRecentMessages('inbox', 7, maxResults, offset);
 }
 
 describe('Pagination: boundary conditions', () => {
@@ -733,353 +709,128 @@ describe('Pagination: sequential page traversal', () => {
   });
 });
 
-// ─── Collection cap vs sort order regression test ─────────────────
-// Reproduces the bug where SEARCH_COLLECTION_CAP truncated results BEFORE
-// sorting, causing getRecentMessages to silently drop the newest messages
-// when the date range contained more than SEARCH_COLLECTION_CAP matches.
-// The collector iterated oldest-first, filled up at the cap, then sorted —
-// but the newest messages were never collected.
+it('returns the newest 200 of 2000 messages enumerated oldest first', () => {
+  const now = Date.now();
+  const headers = Array.from({ length: 2000 }, (_, i) => ({
+    messageId: 'msg-' + i, date: (now - 2000 + i) * 1000, getStringProperty: () => '',
+  }));
+  const results = messageApi(headers).getRecentMessages('inbox', 7, 200);
+  assert.equal(results.length, 200);
+  assert.equal(results[0].id, 'msg-1999');
+  assert.equal(results[199].id, 'msg-1800');
+});
 
-describe('Collection cap: newest messages must survive sort-after-collect', () => {
-  // Simulate the collect-then-sort pattern used by getRecentMessages/searchMessages.
-  // Messages arrive in oldest-first order (like db.enumerateMessages on IMAP).
-  function simulateCollectAndPaginate(totalMessages, collectionCap, requestedLimit) {
-    // Generate messages oldest-first (like IMAP enumeration order)
-    const allMessages = Array.from({ length: totalMessages }, (_, i) => ({
-      id: `msg-${i}`,
-      _dateTs: (i + 1) * 1000000, // older messages have lower timestamps
-    }));
-
-    // Simulate collection with cap (the buggy pattern)
-    const collected = [];
-    for (const msg of allMessages) {
-      if (collected.length >= collectionCap) break;
-      collected.push(msg);
+describe('Direct compose subjects', () => {
+  const factory = { createInstance: () => ({ setHeader() {} }) };
+  for (const [action, prefix] of [['replyToMessage', 'Re:'], ['forwardMessage', 'Fwd:']]) {
+    for (const [subject, expected] of [
+      [prefix.toUpperCase() + ' Hello', prefix.toUpperCase() + ' Hello'],
+      [prefix.toLowerCase() + ' Hello', prefix.toLowerCase() + ' Hello'],
+      [prefix + ' Hello', prefix + ' Hello'],
+      [prefix + ' ' + prefix + ' nested', prefix + ' ' + prefix + ' nested'],
+      ['Hello', prefix + ' Hello'],
+      ['', prefix + ' '],
+      ['About ' + prefix.toLowerCase() + ' something', prefix + ' About ' + prefix.toLowerCase() + ' something'],
+    ]) {
+      it(action + ' formats ' + JSON.stringify(subject), async () => {
+        const api = loadApi([action], {
+          isSkipReviewBlocked: () => false,
+          findMessage: () => ({
+            msgHdr: { mime2DecodedSubject: subject, subject: subject ? 'encoded' : '' },
+            folder: { getUriForMsg: () => 'mock' },
+          }),
+          filePathsToAttachDescs: () => ({ descs: [], failed: [] }),
+          Ci: { nsIMsgCompType: {}, nsIMsgCompDeliverMode: {} },
+          Cc: {
+            '@mozilla.org/messengercompose/composeparams;1': factory,
+            '@mozilla.org/messengercompose/composefields;1': factory,
+          },
+          setComposeIdentity() {},
+          resolveComposeFormat: () => ({ useHtml: false }),
+          ChromeUtils: { importESModule: () => ({
+            MsgHdrToMimeMessage: (header, context, callback) => callback(header, {}),
+          }) },
+          extractPlainTextBody: () => '',
+          sendMessageDirectly: async fields => ({ subject: fields.subject }),
+        });
+        const result = action === 'replyToMessage'
+          ? await api.replyToMessage('id', 'inbox', '', false, false, null, null, null, null, null, true)
+          : await api.forwardMessage('id', 'inbox', 'to@example.invalid', '', false, null, null, null, null, true);
+        assert.equal(result.subject, expected, result.error);
+      });
     }
-
-    // Sort newest-first (like production code)
-    collected.sort((a, b) => b._dateTs - a._dateTs);
-
-    // Return the first requestedLimit (like paginate with offset=0)
-    return collected.slice(0, requestedLimit);
   }
-
-  it('with low cap, newest messages are silently dropped (demonstrates the bug)', () => {
-    // 2000 messages, cap at 1000, want 200 newest
-    const results = simulateCollectAndPaginate(2000, 1000, 200);
-
-    // The newest message should be msg-1999 (highest timestamp)
-    // BUG: with cap=1000, collector stops at msg-999, so msg-1999 is never collected
-    const newestId = results[0].id;
-    assert.equal(newestId, 'msg-999',
-      'Bug confirmed: cap=1000 means the newest message (msg-1999) was never collected');
-    assert.notEqual(newestId, 'msg-1999',
-      'Bug confirmed: msg-1999 is missing from results');
-  });
-
-  it('with high cap, newest messages are correctly returned (the fix)', () => {
-    // Same scenario but with cap=10000 — all 2000 messages fit
-    const results = simulateCollectAndPaginate(2000, 10000, 200);
-
-    // Now the newest message IS msg-1999
-    assert.equal(results[0].id, 'msg-1999',
-      'Fix confirmed: with cap=10000, newest message is correctly returned');
-    assert.equal(results[199].id, 'msg-1800',
-      'Fix confirmed: 200 newest messages returned in correct order');
-  });
 });
 
-// ─── Reply subject prefix tests ──────────────────────────────────
-
-describe('Reply: Re: prefix handling', () => {
-  // OLD (buggy): case-sensitive, used raw subject
-  function addRePrefixOld(subject) {
-    return subject.startsWith("Re:") ? subject : `Re: ${subject}`;
+describe('searchMessages end date', () => {
+  for (const [endDate, count] of [
+    ['2024-01-15', 2], ['  2024-01-15  ', 2], ['2024-01-15T00:00:00', 1],
+    ['2024-01-15 12:00', 1], ['2024-01', 1],
+    ['Totally invalid', 3], ['no time here', 3], ['', 3], [null, 3],
+  ]) {
+    it('filters messages for ' + JSON.stringify(endDate), () => {
+      const start = Date.parse(endDate) || Date.UTC(2024, 0, 15);
+      const headers = [-1, 1, 25].map(hours => ({
+        messageId: String(hours), date: (start + hours * 3600000) * 1000, getStringProperty: () => '',
+      }));
+      const result = messageApi(headers).searchMessages('', 'inbox', null, endDate);
+      assert.equal(result.length, count);
+    });
   }
-
-  // NEW (fixed): case-insensitive regex, uses decoded subject
-  function addRePrefixFixed(subject) {
-    return /^re:/i.test(subject) ? subject : `Re: ${subject}`;
-  }
-
-  it('BUG: old code double-prefixes "RE: Hello" (uppercase)', () => {
-    // Old code only checked startsWith("Re:") — case-sensitive
-    assert.equal(addRePrefixOld('RE: Hello'), 'Re: RE: Hello',
-      'Bug confirmed: old code produces double prefix');
-  });
-
-  it('FIX: new code handles "RE: Hello" correctly', () => {
-    assert.equal(addRePrefixFixed('RE: Hello'), 'RE: Hello');
-  });
-
-  it('BUG: old code double-prefixes "re: Hello" (lowercase)', () => {
-    assert.equal(addRePrefixOld('re: Hello'), 'Re: re: Hello',
-      'Bug confirmed: old code produces double prefix');
-  });
-
-  it('FIX: new code handles "re: Hello" correctly', () => {
-    assert.equal(addRePrefixFixed('re: Hello'), 're: Hello');
-  });
-
-  it('FIX: does not double-prefix "Re: Hello"', () => {
-    assert.equal(addRePrefixFixed('Re: Hello'), 'Re: Hello');
-  });
-
-  it('FIX: does not double-prefix "Re: Re: nested"', () => {
-    assert.equal(addRePrefixFixed('Re: Re: nested'), 'Re: Re: nested');
-  });
-
-  it('FIX: adds prefix to plain subject', () => {
-    assert.equal(addRePrefixFixed('Hello'), 'Re: Hello');
-  });
-
-  it('FIX: adds prefix to empty subject', () => {
-    assert.equal(addRePrefixFixed(''), 'Re: ');
-  });
-
-  it('FIX: adds prefix when "re" is not at start', () => {
-    assert.equal(addRePrefixFixed('About re: something'), 'Re: About re: something');
-  });
 });
 
-// ─── endDate heuristic tests ────────────────────────────────────
-
-describe('searchMessages: endDate date-only detection', () => {
-  // OLD (buggy): checks for "T" anywhere in string
-  function isDateOnlyOld(endDate) {
-    return endDate && !endDate.includes("T");
+describe('searchContacts limits', () => {
+  for (const [total, maxResults, expected] of [
+    [49, undefined, 49], [50, undefined, 50], [51, undefined, 50],
+    [100, 25, 25], [300, 999, 200],
+  ]) {
+    it('returns ' + expected + ' of ' + total + ' contacts', () => {
+      const childCards = Array.from({ length: total }, (_, i) => ({ UID: String(i) }));
+      const { searchContacts } = loadApi(['searchContacts'], {
+        ...limits, getAccessibleAddressBooks: () => [{ childCards }], formatContact: card => card,
+      });
+      const result = searchContacts('', maxResults);
+      assert.deepEqual(result.contacts ?? result, childCards.slice(0, expected));
+      // At the exact limit, protect the data without pinning the ambiguous hasMore flag.
+      if (total < limits.DEFAULT_MAX_RESULTS) assert.ok(Array.isArray(result));
+      if (total > expected) {
+        assert.equal(result.hasMore, true);
+        assert.match(result.message, /limited/);
+      }
+    });
   }
-
-  // NEW (fixed): strict ISO date-only regex
-  function isDateOnlyFixed(endDate) {
-    return endDate && /^\d{4}-\d{2}-\d{2}$/.test(endDate.trim());
-  }
-
-  it('BUG: old code treats "Totally invalid" as date-only=false (has "T")', () => {
-    // Old code: !("Totally invalid".includes("T")) → false (has "T")
-    // This means it does NOT add 24h — but only by accident (because "T" is in "Totally")
-    // The real bug: the heuristic is fragile and would fail on other strings
-    assert.equal(isDateOnlyOld('Totally invalid'), false);
-  });
-
-  it('BUG: old code treats "no time here" as date-only=true (no "T")', () => {
-    // Old code: !("no time here".includes("T")) → true — adds 24h to garbage input
-    assert.equal(isDateOnlyOld('no time here'), true,
-      'Bug confirmed: old code adds 24h offset to garbage string without "T"');
-  });
-
-  it('FIX: new code rejects "Totally invalid"', () => {
-    assert.equal(isDateOnlyFixed('Totally invalid'), false);
-  });
-
-  it('FIX: new code rejects "no time here"', () => {
-    assert.equal(isDateOnlyFixed('no time here'), false);
-  });
-
-  it('FIX: detects "2024-01-15" as date-only', () => {
-    assert.equal(isDateOnlyFixed('2024-01-15'), true);
-  });
-
-  it('FIX: detects "2024-01-15T00:00:00" as NOT date-only', () => {
-    assert.equal(isDateOnlyFixed('2024-01-15T00:00:00'), false);
-  });
-
-  it('FIX: rejects empty string', () => {
-    assert.ok(!isDateOnlyFixed(''));
-  });
-
-  it('FIX: rejects null', () => {
-    assert.ok(!isDateOnlyFixed(null));
-  });
-
-  it('FIX: handles whitespace-padded date', () => {
-    assert.equal(isDateOnlyFixed('  2024-01-15  '), true);
-  });
-
-  it('FIX: rejects partial date "2024-01"', () => {
-    assert.equal(isDateOnlyFixed('2024-01'), false);
-  });
-
-  it('FIX: rejects date with time "2024-01-15 12:00"', () => {
-    assert.equal(isDateOnlyFixed('2024-01-15 12:00'), false);
-  });
 });
 
-// ─── searchContacts truncation signal tests ─────────────────────
-
-describe('searchContacts: truncation signaling', () => {
-  // OLD (buggy): silent truncation at hardcoded 50, returns plain array
-  function simulateSearchContactsOld(totalContacts) {
-    const DEFAULT_MAX = 50;
-    const results = [];
-    for (let i = 0; i < totalContacts; i++) {
-      results.push({ id: `contact-${i}`, email: `user${i}@example.com` });
-      if (results.length >= DEFAULT_MAX) break;
-    }
-    return results; // Always plain array — no truncation signal
+describe('Task due dates', () => {
+  for (const [dueDate, expected] of [
+    ['no time here', 'invalid'], ['Totally invalid', 'invalid'],
+    ['2024-06-15', 'all-day'], ['  2024-06-15  ', 'all-day'],
+    ['2024-06-15T14:30:00', 'timed'], ['2024-06-15 14:30', 'timed'],
+    ['', 'absent'], [null, 'absent'],
+  ]) {
+    it('handles ' + JSON.stringify(dueDate) + ' as ' + expected, async () => {
+      let task;
+      const { _createTask } = loadApi(['_createTask'], {
+        CalTodo: class {},
+        cal: {
+          createDateTime: () => ({ resetTo() {} }),
+          dtz: { jsDateToDateTime: () => ({ isDate: false }) },
+        },
+        Services: { wm: { getMostRecentWindow: () => ({
+          createTodoWithDialog(calendar, date, template, todo) { task = todo; },
+        }) } },
+      });
+      const result = await _createTask('test', dueDate);
+      if (expected === 'invalid') {
+        assert.match(result.error, /Invalid dueDate/);
+        assert.equal(task, undefined);
+      } else {
+        assert.equal(result.success, true, result.error);
+        if (expected === 'absent') assert.equal(task.dueDate, undefined);
+        else assert.equal(task.dueDate.isDate, expected === 'all-day');
+      }
+    });
   }
-
-  // NEW (fixed): signals truncation, supports maxResults
-  function simulateSearchContactsFixed(totalContacts, maxResults) {
-    const DEFAULT_MAX = 50;
-    const MAX_CAP = 200;
-    const requestedLimit = Number(maxResults);
-    const limit = Number.isFinite(requestedLimit) && requestedLimit > 0
-      ? Math.min(Math.floor(requestedLimit), MAX_CAP)
-      : DEFAULT_MAX;
-
-    const results = [];
-    let truncated = false;
-    for (let i = 0; i < totalContacts; i++) {
-      results.push({ id: `contact-${i}`, email: `user${i}@example.com` });
-      if (results.length >= limit) { truncated = true; break; }
-    }
-
-    if (truncated) {
-      return { contacts: results, hasMore: true, message: `Results limited to ${limit}. Refine your query to see more.` };
-    }
-    return results;
-  }
-
-  it('BUG: old code silently truncates at 50 with no signal', () => {
-    const result = simulateSearchContactsOld(100);
-    assert.ok(Array.isArray(result), 'Bug: returns plain array even when truncated');
-    assert.equal(result.length, 50, 'Bug: silently capped at 50');
-    // No hasMore, no message — caller has no idea there are 50 more contacts
-  });
-
-  it('FIX: new code signals truncation with hasMore', () => {
-    const result = simulateSearchContactsFixed(100);
-    assert.ok(!Array.isArray(result), 'Fix: returns object with metadata');
-    assert.equal(result.hasMore, true);
-    assert.equal(result.contacts.length, 50);
-    assert.ok(result.message.includes('limited'));
-  });
-
-  it('FIX: returns plain array when under limit', () => {
-    const result = simulateSearchContactsFixed(10);
-    assert.ok(Array.isArray(result));
-    assert.equal(result.length, 10);
-  });
-
-  it('FIX: respects custom maxResults', () => {
-    const result = simulateSearchContactsFixed(100, 25);
-    assert.ok(!Array.isArray(result));
-    assert.equal(result.contacts.length, 25);
-    assert.equal(result.hasMore, true);
-  });
-
-  it('FIX: caps maxResults at 200', () => {
-    const result = simulateSearchContactsFixed(300, 999);
-    assert.equal(result.contacts.length, 200);
-    assert.equal(result.hasMore, true);
-  });
-
-  it('FIX: no truncation signal when under limit', () => {
-    const result = simulateSearchContactsFixed(49);
-    assert.ok(Array.isArray(result));
-    assert.equal(result.length, 49);
-  });
-});
-
-// ─── Forward: Fwd: prefix handling ─────────────────────────────────
-
-describe('Forward: Fwd: prefix handling', () => {
-  // OLD (buggy): case-sensitive, used raw subject
-  function addFwdPrefixOld(subject) {
-    return subject.startsWith("Fwd:") ? subject : `Fwd: ${subject}`;
-  }
-
-  // NEW (fixed): case-insensitive regex, uses decoded subject
-  function addFwdPrefixFixed(subject) {
-    return /^fwd:/i.test(subject) ? subject : `Fwd: ${subject}`;
-  }
-
-  it('BUG: old code double-prefixes "FWD: Hello" (uppercase)', () => {
-    assert.equal(addFwdPrefixOld('FWD: Hello'), 'Fwd: FWD: Hello',
-      'Bug confirmed: old code produces double prefix');
-  });
-
-  it('FIX: new code handles "FWD: Hello" correctly', () => {
-    assert.equal(addFwdPrefixFixed('FWD: Hello'), 'FWD: Hello');
-  });
-
-  it('BUG: old code double-prefixes "fwd: Hello" (lowercase)', () => {
-    assert.equal(addFwdPrefixOld('fwd: Hello'), 'Fwd: fwd: Hello',
-      'Bug confirmed: old code produces double prefix');
-  });
-
-  it('FIX: new code handles "fwd: Hello" correctly', () => {
-    assert.equal(addFwdPrefixFixed('fwd: Hello'), 'fwd: Hello');
-  });
-
-  it('FIX: does not double-prefix "Fwd: Hello"', () => {
-    assert.equal(addFwdPrefixFixed('Fwd: Hello'), 'Fwd: Hello');
-  });
-
-  it('FIX: adds prefix to plain subject', () => {
-    assert.equal(addFwdPrefixFixed('Hello'), 'Fwd: Hello');
-  });
-
-  it('FIX: adds prefix to empty subject', () => {
-    assert.equal(addFwdPrefixFixed(''), 'Fwd: ');
-  });
-
-  it('FIX: adds prefix when "fwd" is not at start', () => {
-    assert.equal(addFwdPrefixFixed('About fwd: something'), 'Fwd: About fwd: something');
-  });
-});
-
-// ─── createTask: date-only detection ───────────────────────────────
-
-describe('createTask: date-only detection', () => {
-  // OLD (buggy): checks for "T" anywhere
-  function isDateOnlyOld(dateStr) {
-    return dateStr && !dateStr.includes("T");
-  }
-
-  // NEW (fixed): strict YYYY-MM-DD regex
-  function isDateOnlyFixed(dateStr) {
-    return dateStr && /^\d{4}-\d{2}-\d{2}$/.test(dateStr.trim());
-  }
-
-  it('BUG: old code treats "no time here" as date-only', () => {
-    assert.equal(isDateOnlyOld('no time here'), true,
-      'Bug: string without T is falsely treated as date-only');
-  });
-
-  it('FIX: new code rejects "no time here"', () => {
-    assert.equal(isDateOnlyFixed('no time here'), false);
-  });
-
-  it('BUG: old code treats "Totally invalid" as having time (because of T)', () => {
-    assert.equal(isDateOnlyOld('Totally invalid'), false,
-      'Bug: "T" in string makes it look like a datetime');
-  });
-
-  it('FIX: new code correctly rejects "Totally invalid"', () => {
-    assert.equal(isDateOnlyFixed('Totally invalid'), false);
-  });
-
-  it('FIX: accepts valid date-only "2024-06-15"', () => {
-    assert.equal(isDateOnlyFixed('2024-06-15'), true);
-  });
-
-  it('FIX: rejects datetime "2024-06-15T14:30:00"', () => {
-    assert.equal(isDateOnlyFixed('2024-06-15T14:30:00'), false);
-  });
-
-  it('FIX: handles whitespace-padded date', () => {
-    assert.equal(isDateOnlyFixed('  2024-06-15  '), true);
-  });
-
-  it('FIX: rejects empty string', () => {
-    assert.ok(!isDateOnlyFixed(''));
-  });
-
-  it('FIX: rejects null', () => {
-    assert.ok(!isDateOnlyFixed(null));
-  });
 });
 
 // ─── Validation adversarial tests ─────────────────────────────────
@@ -1195,34 +946,6 @@ describe('Validation: adversarial and edge-case inputs', () => {
 // ─── Coercion tests ──────────────────────────────────────────────
 
 describe('Coercion: string-to-type conversion', () => {
-  /**
-   * Replicate coerceToolArgs from api.js.
-   */
-  function coerceToolArgs(name, args, toolSchemas) {
-    const schema = toolSchemas[name];
-    if (!schema) return args;
-    const props = schema.properties || {};
-    for (const [key, value] of Object.entries(args)) {
-      if (value === undefined || value === null) continue;
-      const propSchema = Object.prototype.hasOwnProperty.call(props, key) ? props[key] : undefined;
-      if (!propSchema) continue;
-      const expected = propSchema.type;
-      if (expected === "boolean" && typeof value === "string") {
-        if (value === "true") args[key] = true;
-        else if (value === "false") args[key] = false;
-      } else if (expected === "number" && typeof value === "string") {
-        const n = Number(value);
-        if (Number.isFinite(n)) args[key] = n;
-      } else if (expected === "array" && typeof value === "string") {
-        try {
-          const parsed = JSON.parse(value);
-          if (Array.isArray(parsed)) args[key] = parsed;
-        } catch { /* leave as-is */ }
-      }
-    }
-    return args;
-  }
-
   const schemas = {
     searchMessages: {
       properties: {
@@ -1245,69 +968,73 @@ describe('Coercion: string-to-type conversion', () => {
     },
   };
 
+  const { coerceToolArgs } = loadApi(['coerceToolArgs'], {
+    tools: Object.entries(schemas).map(([name, inputSchema]) => ({ name, inputSchema })),
+  });
+
   it('coerces "true" string to boolean true', () => {
     const args = { query: 'test', unreadOnly: 'true' };
-    coerceToolArgs('searchMessages', args, schemas);
+    coerceToolArgs('searchMessages', args);
     assert.strictEqual(args.unreadOnly, true);
   });
 
   it('coerces "false" string to boolean false', () => {
     const args = { query: 'test', unreadOnly: 'false' };
-    coerceToolArgs('searchMessages', args, schemas);
+    coerceToolArgs('searchMessages', args);
     assert.strictEqual(args.unreadOnly, false);
   });
 
   it('coerces dedupByMessageId "false" string to boolean false', () => {
     const args = { query: 'test', dedupByMessageId: 'false' };
-    coerceToolArgs('searchMessages', args, schemas);
+    coerceToolArgs('searchMessages', args);
     assert.strictEqual(args.dedupByMessageId, false);
   });
 
   it('leaves non-boolean strings unchanged for boolean fields', () => {
     const args = { query: 'test', unreadOnly: 'yes' };
-    coerceToolArgs('searchMessages', args, schemas);
+    coerceToolArgs('searchMessages', args);
     assert.strictEqual(args.unreadOnly, 'yes');
   });
 
   it('coerces numeric string to number', () => {
     const args = { query: 'test', maxResults: '50' };
-    coerceToolArgs('searchMessages', args, schemas);
+    coerceToolArgs('searchMessages', args);
     assert.strictEqual(args.maxResults, 50);
   });
 
   it('coerces "0" string to number 0', () => {
     const args = { query: 'test', offset: '0' };
-    coerceToolArgs('searchMessages', args, schemas);
+    coerceToolArgs('searchMessages', args);
     assert.strictEqual(args.offset, 0);
   });
 
   it('leaves non-numeric strings unchanged for number fields', () => {
     const args = { query: 'test', maxResults: 'fifty' };
-    coerceToolArgs('searchMessages', args, schemas);
+    coerceToolArgs('searchMessages', args);
     assert.strictEqual(args.maxResults, 'fifty');
   });
 
   it('coerces JSON array string to array', () => {
     const args = { to: 'a@b.com', subject: 's', body: 'b', attachments: '["file1.pdf","file2.pdf"]' };
-    coerceToolArgs('sendMail', args, schemas);
+    coerceToolArgs('sendMail', args);
     assert.deepStrictEqual(args.attachments, ['file1.pdf', 'file2.pdf']);
   });
 
   it('leaves invalid JSON string unchanged for array fields', () => {
     const args = { to: 'a@b.com', subject: 's', body: 'b', attachments: 'not-json' };
-    coerceToolArgs('sendMail', args, schemas);
+    coerceToolArgs('sendMail', args);
     assert.strictEqual(args.attachments, 'not-json');
   });
 
   it('does not coerce JSON object string to array', () => {
     const args = { to: 'a@b.com', subject: 's', body: 'b', attachments: '{"key":"val"}' };
-    coerceToolArgs('sendMail', args, schemas);
+    coerceToolArgs('sendMail', args);
     assert.strictEqual(args.attachments, '{"key":"val"}');
   });
 
   it('does not touch unknown parameters', () => {
     const args = { query: 'test', unknown: 'true' };
-    coerceToolArgs('searchMessages', args, schemas);
+    coerceToolArgs('searchMessages', args);
     assert.strictEqual(args.unknown, 'true');
   });
 });
