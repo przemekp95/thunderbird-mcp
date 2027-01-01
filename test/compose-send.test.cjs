@@ -21,7 +21,7 @@ function fixture() {
     removeEventListener(name) { events.delete(name); },
     GenericSendMessage(mode) { assert.equal(mode, 0); assert.equal(this.DoSpellCheckBeforeSend(), false); if (this.beforeSend) this.beforeSend();
       const event = { defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
-      events.get("compose-send-message")?.(event); if (event.defaultPrevented) return Promise.resolve(); attempts++; return new Promise(resolve => { this.finish = status => { for (const l of [...listeners]) l.ComposeProcessDone(status); resolve(); }; }); },
+      events.get("compose-send-message")?.(event); if (event.defaultPrevented) return Promise.resolve(); attempts++; if (this.loseConfirmation) return Promise.resolve(); return new Promise(resolve => { this.finish = status => { for (const l of [...listeners]) l.ComposeProcessDone(status); resolve(); }; }); },
   };
   const context = { Services: { wm: { getEnumerator: () => [win].values() }, prefs: { getChildList: () => [] } }, Ci: { nsIDocumentEncoder: { OutputRaw: 0 }, nsIMsgCompDeliverMode: { Now: 0 } }, Components: { isSuccessCode: x => x === 0 }, ChromeUtils: { generateQI: () => () => {} }, safeSecurityNotice: () => ({}), sanitizeUntrustedText: (s, max) => String(s || "").slice(0, max), SAFE_MESSAGE_BODY_MAX_CHARS: 12000, SAFE_HEADER_MAX_CHARS: 1000 };
   vm.createContext(context);
@@ -90,4 +90,20 @@ it("rejects an authentic revision after body, recipient, sender or attachment me
     assert.equal(authorizations, 0);
     assert.equal(f.attempts(), 0);
   }
+});
+
+it("keeps an unconfirmed send blocked after the native call returns without a completion event", async () => {
+  const f = fixture();
+  const originalSpellCheck = f.win.DoSpellCheckBeforeSend;
+  const audit = [];
+  f.access.auditSendResult = attempt => audit.push([attempt.auditId, attempt.state]);
+  f.win.loseConfirmation = true;
+  f.api.sendComposeWindow(f.id, f.revision, true, f.access);
+  await new Promise(resolve => setImmediate(resolve));
+
+  assert.equal(f.api.getComposeSendStatus(f.id, f.access).state, "unconfirmed");
+  assert.equal(f.win.DoSpellCheckBeforeSend, originalSpellCheck);
+  assert.equal(f.api.sendComposeWindow(f.id, f.revision, true, f.access).success, false);
+  assert.equal(f.attempts(), 1);
+  assert.deepEqual(audit, [["test-audit", "unconfirmed"]]);
 });
